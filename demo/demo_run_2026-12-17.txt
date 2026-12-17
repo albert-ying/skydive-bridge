@@ -1,0 +1,11 @@
+# Output of the run the demo replays, 17 December 2026, with the home folder written as ~.
+# The [start] and [exit ... end] lines are Unix times added by the script that ran the command.
+[start 1797504256]
+$ skydive ask --wait --title "Write a hello file" "Open TextEdit, write the line Hello from skydive-bridge, and save it as hello.txt in this task's save_to folder."
+queued: ~/Skydive/inbox/2026-12-17_024416_write-a-hello-file.md
+2026-12-17T02:44:19-08:00 the launcher's text box has no keyboard focus in Skydive; saying the instruction instead
+2026-12-17T02:44:28-08:00 kicked: said the queue instruction; 1 waiting, 0 abandoned; first 2026-12-17_024416_write-a-hello-file.md; try 1
+started: Skydive has the queue instruction
+done: ~/Skydive/done/2026-12-17_024416_write-a-hello-file.md
+Created ~/Skydive/files/2026-12-17_024416_write-a-hello-file/hello.txt as a plain-text file containing "Hello from skydive-bridge".
+[exit 0 end 1797504308]

@@ -1,0 +1,27 @@
+{
+  "agent": "Claude Code",
+  "command": "skydive ask --wait --title \"Write a hello file\" \"Open TextEdit, write the line Hello from skydive-bridge, and save it as hello.txt in this task's save_to folder.\"",
+  "queued": "queued: ~/Skydive/inbox/2026-12-17_024416_write-a-hello-file.md",
+  "kicked": [
+    "2026-12-17T02:44:19-08:00 the launcher's text box has no keyboard focus in Skydive; saying the instruction instead",
+    "2026-12-17T02:44:28-08:00 kicked: said the queue instruction; 1 waiting, 0 abandoned; first 2026-12-17_024416_write-a-hello-file.md; try 1"
+  ],
+  "started": "started: Skydive has the queue instruction",
+  "how": "said",
+  "instruction": "Run my Skydive task queue. Open the README file in the Skydive folder in my home folder, and follow its steps.",
+  "seconds": 37,
+  "secondsLabel": "37 s",
+  "done": "done: ~/Skydive/done/2026-12-17_024416_write-a-hello-file.md",
+  "result": [
+    "Created ~/Skydive/files/2026-12-17_024416_write-a-hello-file/hello.txt as a plain-text file containing \"Hello from skydive-bridge\"."
+  ],
+  "taskShort": "write-a-hello-file.md",
+  "file": {
+    "path": "~/Skydive/files/2026-12-17_024416_write-a-hello-file/hello.txt",
+    "text": "Hello from skydive-bridge"
+  },
+  "source": {
+    "recorded": "2026-12-17, Skydive 26.1214, macOS 27.0",
+    "secondsMeaning": "from the end of the spoken instruction (02:44:28, the kicked line) to the task file reaching done/ (02:45:05, its Date Added in done/)"
+  }
+}

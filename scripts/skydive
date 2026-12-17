@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# skydive: hand a task to OpenAI Skydive from a shell or an AI agent.
+#
+#   skydive ask [--title T] [--save-to DIR] [--from NAME] [--input MODE] [--later] [--wait]
+#               [--timeout SEC] [--] "what to do"
+#       Write the task into the queue (~/Skydive/inbox) and start Skydive on it now. With --wait,
+#       wait until Skydive moves it to done/ or failed/ and print its Result section. "-" as the
+#       text reads it from stdin. --later only queues it: the half-hourly schedule, if installed
+#       (SKYDIVE_SCHEDULE=on install.sh), starts it after 3 idle minutes, and otherwise skydive kick
+#       or the next ask without --later does.
+#   skydive kick [--input MODE]  Start Skydive on the tasks waiting in inbox/ now, adding none.
+#   skydive send [--input MODE] [--] "text"
+#                               Hand text to Skydive's launcher now, outside the queue.
+#   skydive wait TASK [--timeout SEC]
+#                               Wait for a queued task (its file name) and print its Result.
+#   skydive status              List the queue.
+#   skydive check               Check the app and its permission, Skydive and its shortcut, and
+#                               the schedule. Changes nothing.
+#
+# --input auto (default) types the instruction when Skydive gives the launcher's text box keyboard
+# focus and says it with `say` otherwise; text never speaks and hands nothing over without focus;
+# voice always speaks. It applies only to the handover the command starts now: a task the schedule
+# starts later (after --later or exit 2) is handed over in auto mode and may be spoken.
+#
+# Exit codes:
+#   0    started or sent; with --wait, done
+#   1    failed (with --wait, the task is in failed/), or the trigger cannot run on this Mac (see
+#        skydive check); a task queued before that stays in inbox/, so do not ask again
+#   2    --later was given, or not started now: a key was pressed in the last 10 s, the screen is
+#        locked, Skydive shows a window or is still on a task, another trigger run is in progress,
+#        or the handover failed; the task stays in inbox/ (start it with skydive kick), and with
+#        --wait the command keeps waiting if the schedule is installed or Skydive may be on the queue
+#   124  still waiting at the timeout; the task stays queued
+#
+# Environment: SKYDIVE_QUEUE (default ~/Skydive; a queue in another folder needs --input text on
+# every ask and kick, because the spoken instruction names ~/Skydive, and the schedule, whose
+# handover is usually spoken, does not serve it), SKYDIVE_APP (default ~/Applications/Skydive
+# Kick.app), SKYDIVE_FROM (the task's from: line, default agent).
+set -euo pipefail
+
+QUEUE="${SKYDIVE_QUEUE:-$HOME/Skydive}"
+# The app runs with / as its working folder, so the queue path it gets must be absolute.
+case "$QUEUE" in
+  "~" | "~/"*) QUEUE="$HOME${QUEUE#\~}" ;;
+  /*) ;;
+  *) QUEUE="$PWD/$QUEUE" ;;
+esac
+APP="${SKYDIVE_APP:-$HOME/Applications/Skydive Kick.app}"
+LABEL="io.github.albert-ying.skydive-bridge"
+SCHEDULE="$HOME/Library/LaunchAgents/$LABEL.plist"
+SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+HERE="$(cd -P "$(dirname "$SELF")" && pwd -P)"
+
+die() { echo "skydive: $*" >&2; exit 1; }
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; }
+has_text() { [[ "$1" =~ [^[:space:]] ]]; }
+need_app() { [[ -d "$APP" ]] || die "Skydive Kick is not installed at $APP (run install.sh)"; }
+scheduled() { [[ -f "$SCHEDULE" ]]; }
+check_input() { [[ "$1" =~ ^(auto|text|voice)$ ]] || die "--input takes auto, text or voice"; }
+
+# Where a task that was not started now goes next.
+not_started_note() {
+  if scheduled; then
+    echo "the task waits in inbox/ for the next scheduled run"
+  else
+    echo "no schedule is installed, so the task waits in inbox/; start it with: skydive kick"
+  fi
+}
+
+# Start the app with `open`, so that macOS judges it by its own Accessibility permission, and print
+# what this run logged. The app writes each log line to its standard output as well as to kick.log,
+# so the lines are this run's alone.
+run_app() {
+  need_app
+  local out
+  out="$(mktemp)"
+  # -g: a Skydive Kick brought to the front would take keyboard focus from Skydive's launcher.
+  if ! open -g -n -W -a "$APP" --stdout "$out" --stderr "$out" --args --root "$QUEUE" "$@"; then
+    rm -f "$out"
+    die "could not start $APP"
+  fi
+  cat "$out"
+  rm -f "$out"
+}
+
+result_of() {   # print the Result section of a finished task file
+  awk 'found { print } /^## Result/ { found = 1 }' "$1"
+}
+
+find_task() {   # the folder a task file is in, or nothing
+  local d
+  for d in inbox running done failed; do
+    if [[ -f "$QUEUE/$d/$1" ]]; then echo "$d"; return 0; fi
+  done
+}
+
+wait_for() {   # wait_for FILE_NAME TIMEOUT
+  local name="$1" timeout="$2" waited=0 where
+  while :; do
+    if [[ -f "$QUEUE/done/$name" ]]; then
+      echo "done: $QUEUE/done/$name"
+      result_of "$QUEUE/done/$name"
+      return 0
+    fi
+    if [[ -f "$QUEUE/failed/$name" ]]; then
+      echo "failed: $QUEUE/failed/$name"
+      result_of "$QUEUE/failed/$name"
+      return 1
+    fi
+    (( waited < timeout )) || break
+    sleep 5
+    waited=$((waited + 5))
+  done
+  where="$(find_task "$name")"
+  if [[ -n "$where" ]]; then where="in $where/"; else where="in no queue folder"; fi
+  echo "still waiting after $timeout s: $name is $where"
+  return 124
+}
+
+slug() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -e 's/[^a-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-40 | sed 's/-$//'
+}
+
+first_line() {   # first non-blank line, trimmed, at most 70 characters
+  local line
+  line="$(awk 'NF { print; exit }' <<<"$1")"
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  local LC_ALL=en_US.UTF-8
+  printf '%s' "${line:0:70}"
+}
+
+# Classify a run of the trigger from its log lines; prints a verdict and returns 0, 1, 2 or 3.
+# 3: a Skydive session may be under way, and queue/README.md has it take the waiting tasks next.
+classify_kick() {
+  local lines="$1"
+  if [[ -z "$lines" ]]; then
+    echo "Skydive Kick ran but logged nothing; run: skydive check"
+    return 1
+  fi
+  printf '%s\n' "$lines"
+  if grep -q ' kicked: ' <<<"$lines"; then
+    echo "started: Skydive has the queue instruction"
+    return 0
+  fi
+  if grep -q ' blocked: ' <<<"$lines"; then
+    echo "Skydive Kick could not run; run: skydive check"
+    return 1
+  fi
+  # Faults that stay until someone fixes them: retrying or waiting does not help.
+  if grep -q -E "Skydive is not running|launcher shortcut .*(is missing or cannot be read|has no Control or Command key)|cannot be saved" <<<"$lines"; then
+    echo "Skydive Kick cannot start Skydive on this Mac now; run: skydive check"
+    return 1
+  fi
+  if grep -q 'another run of the trigger is in progress' <<<"$lines"; then
+    echo "not started: another run of Skydive Kick (another skydive ask, kick or send, a probe or the schedule) is in progress; if that run starts Skydive on the queue, Skydive takes this task as well, otherwise $(not_started_note)"
+    return 3
+  fi
+  if grep -q 'Skydive is working on' <<<"$lines"; then
+    echo "not started: a task in running/ was touched in the last hour; if Skydive is still working through the queue it takes the waiting tasks after that one, otherwise $(not_started_note)"
+    return 3
+  fi
+  echo "not started now; $(not_started_note)"
+  return 2
+}
+
+cmd_ask() {
+  local text="" have_text=0 title="" save_to="" from="${SKYDIVE_FROM:-agent}" wait=0 later=0 timeout=1800 input=auto input_set=0
+  set_text() {
+    (( have_text == 0 )) || die "give the task as one argument (quote it)"
+    text="$1"; have_text=1
+  }
+  while (($#)); do
+    case "$1" in
+      --title) (($# >= 2)) || die "--title needs a value"; title="$2"; shift 2 ;;
+      --save-to) (($# >= 2)) || die "--save-to needs a value"; save_to="$2"; shift 2 ;;
+      --from) (($# >= 2)) || die "--from needs a value"; from="$2"; shift 2 ;;
+      --timeout) (($# >= 2)) || die "--timeout needs a value"; timeout="$2"; shift 2 ;;
+      --input) (($# >= 2)) || die "--input needs a value"; input="$2"; input_set=1; shift 2 ;;
+      --wait) wait=1; shift ;;
+      --later) later=1; shift ;;
+      --) shift; (($# == 1)) || die "give the task as one argument after --"; set_text "$1"; shift ;;
+      -) set_text "$(cat)"; shift ;;
+      -h|--help) usage; return 0 ;;
+      -*) die "unknown option $1 (put -- before a task that starts with a dash)" ;;
+      *) set_text "$1"; shift ;;
+    esac
+  done
+  has_text "$text" || die "ask needs the task text"
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "--timeout takes seconds"
+  check_input "$input"
+  (( later && input_set )) && die "--input applies only to a run started now; the schedule hands a --later task over in auto mode"
+  (( later )) || need_app
+  if [[ -n "$title" ]]; then title="$(first_line "$title")"; else title="$(first_line "$text")"; fi
+  from="$(first_line "$from")"
+  case "$save_to" in
+    "" | /*) ;;
+    "~" | "~/"*) save_to="$HOME${save_to#\~}" ;;
+    *) save_to="$PWD/$save_to" ;;
+  esac
+
+  mkdir -p "$QUEUE"/{inbox,running,done,failed,files,logs}
+  local base name n=1 s dest tmp
+  s="$(slug "$title")"
+  base="$(date +%Y-%m-%d_%H%M%S)_${s:-task}"
+  name="$base.md"
+  tmp="$(mktemp "$QUEUE/inbox/.task.XXXXXX")"
+  # Written under a hidden name and linked in under its final one; ln fails when the name exists, so
+  # two callers can never publish the same file.
+  while :; do
+    if [[ -z "$(find_task "$name")" ]]; then
+      dest="${save_to:-$QUEUE/files/${name%.md}}"
+      {
+        printf -- '---\ntitle: %s\nfrom: %s\ncreated: %s\nsave_to: %s\n---\n\n' "$title" "$from" "$(date '+%Y-%m-%d %H:%M:%S')" "$dest"
+        printf '%s\n' "$text"
+      } >"$tmp"
+      if ln "$tmp" "$QUEUE/inbox/$name" 2>/dev/null; then break; fi
+    fi
+    n=$((n + 1))
+    name="$base-$n.md"
+  done
+  rm -f "$tmp"
+  # The task's own files folder exists before Skydive starts, so a save dialog can go straight to it.
+  [[ -n "$save_to" ]] || mkdir -p "$dest"
+  echo "queued: $QUEUE/inbox/$name"
+
+  local status=0 lines where
+  if (( later )); then
+    if scheduled; then
+      echo "not started: --later leaves it for the next scheduled run"
+    else
+      echo "not started: --later only queues it; $(not_started_note)"
+    fi
+    status=2
+  else
+    lines="$(run_app --now --input "$input")"
+    where="$(find_task "$name")"
+    if ! grep -q ' kicked: ' <<<"$lines" && [[ -n "$where" && "$where" != inbox ]]; then
+      # Skydive, already working through the queue, took the task while the trigger ran.
+      [[ -z "$lines" ]] || printf '%s\n' "$lines"
+      echo "started: Skydive already took $name into $where/"
+    else
+      classify_kick "$lines" || status=$?
+    fi
+  fi
+  # A task that was not started now is waited for only when the schedule or a Skydive session
+  # already under way may start it.
+  if (( wait )) && { (( status == 0 || status == 3 )) || { (( status == 2 )) && scheduled; }; }; then
+    wait_for "$name" "$timeout" && return 0 || return $?
+  fi
+  (( status != 3 )) || status=2
+  return "$status"
+}
+
+cmd_kick() {   # start Skydive on the queue now without adding a task
+  local input=auto status=0
+  while (($#)); do
+    case "$1" in
+      --input) (($# >= 2)) || die "--input needs a value"; input="$2"; shift 2 ;;
+      -h|--help) usage; return 0 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  check_input "$input"
+  # The trigger logs nothing on an empty queue, which classify_kick would read as a fault.
+  compgen -G "$QUEUE/inbox/*.md" >/dev/null || { echo "inbox/ is empty; nothing to start"; return 0; }
+  classify_kick "$(run_app --now --input "$input")" || status=$?
+  (( status != 3 )) || status=2
+  return "$status"
+}
+
+cmd_send() {
+  local text="" have_text=0 input=auto
+  while (($#)); do
+    case "$1" in
+      -h|--help) usage; return 0 ;;
+      --input) (($# >= 2)) || die "--input needs a value"; input="$2"; shift 2 ;;
+      --) shift; (($# == 1)) || die "give the text as one argument after --"; text="$1"; have_text=1; shift ;;
+      -) (( have_text == 0 )) || die "give the text as one argument (quote it)"; text="$(cat)"; have_text=1; shift ;;
+      -*) die "unknown option $1 (put -- before text that starts with a dash)" ;;
+      *) (( have_text == 0 )) || die "give the text as one argument (quote it)"; text="$1"; have_text=1; shift ;;
+    esac
+  done
+  has_text "$text" || die "send needs the text"
+  check_input "$input"
+  local lines
+  lines="$(run_app --send "$text" --input "$input")"
+  if [[ -z "$lines" ]]; then
+    echo "Skydive Kick ran but logged nothing; run: skydive check"
+    return 1
+  fi
+  printf '%s\n' "$lines"
+  if grep -q -E ' send: (typed|said) [0-9]+ characters ' <<<"$lines"; then return 0; fi
+  if grep -q ' blocked: ' <<<"$lines"; then echo "Skydive Kick could not run; run: skydive check"; return 1; fi
+  if grep -q -E "Skydive is not running|launcher shortcut .*(is missing or cannot be read|has no Control or Command key)" <<<"$lines"; then
+    echo "Skydive Kick cannot start Skydive on this Mac now; run: skydive check"
+    return 1
+  fi
+  return 2
+}
+
+cmd_wait() {
+  local name="" timeout=1800
+  while (($#)); do
+    case "$1" in
+      --timeout) (($# >= 2)) || die "--timeout needs a value"; timeout="$2"; shift 2 ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z "$name" ]] || die "wait takes one task"; name="$1"; shift ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "wait needs the task file name"
+  [[ "$timeout" =~ ^[0-9]+$ ]] || die "--timeout takes seconds"
+  name="$(basename "$name")"
+  [[ "$name" == *.md ]] || name="$name.md"
+  [[ -n "$(find_task "$name")" ]] || die "no task named $name in $QUEUE"
+  wait_for "$name" "$timeout"
+}
+
+cmd_status() {
+  local d f
+  for d in inbox running done failed; do
+    echo "$d/"
+    shopt -s nullglob
+    for f in "$QUEUE/$d"/*.md; do echo "  $(basename "$f")"; done
+    shopt -u nullglob
+  done
+  if [[ -f "$QUEUE/logs/kick.log" ]]; then
+    echo "last log lines:"
+    tail -n 3 "$QUEUE/logs/kick.log" | sed 's/^/  /'
+  fi
+}
+
+COMMAND="${1:-}"
+[[ $# -gt 0 ]] && shift
+case "$COMMAND" in
+  ask) cmd_ask "$@" ;;
+  kick) cmd_kick "$@" ;;
+  send) cmd_send "$@" ;;
+  wait) cmd_wait "$@" ;;
+  status) cmd_status ;;
+  check) exec "$HERE/install.sh" check ;;
+  "" | -h | --help | help) usage ;;
+  *) die "unknown command $COMMAND (try skydive --help)" ;;
+esac
